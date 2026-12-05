@@ -1,45 +1,134 @@
-# dfp-redteam-forter — Forter sensor (Wish.com)
+# Forter — Sensor Teardown (Wish.com deployment)
 
-Forter's client-side fraud sensor. Full details in the writeups:
-`FORTER_SENSOR_PASS_2026_10_31.md` (first pass) and
-`FORTER_DECRYPT_2026_11_01.md` (the decrypt).
+Forter's fraud sensor seals its `/events` telemetry with **AES-256-CTR using a key hardcoded in the client bundle** — recover it once and every visitor's fingerprint decrypts to plaintext JSON. The kicker: that same key survived a full re-minification from the Oct-31 to the Dec-03 build, so any build decrypts any blob. The transport provides *zero* integrity because the key ships to every visitor.
 
 ---
 
-## What we observed (the shipped payload)
+## At a Glance
 
-**The `/events` telemetry is fully readable: AES-256-CTR with a STATIC key
-recovered from the sensor → gzip → plaintext JSON.**
+| | |
+|---|---|
+| **Read** | 🟢 Full 19-signal plaintext via recovered static AES-256-CTR key |
+| **Tamper** | 🟢 Decrypt → modify → re-encrypt round-trip proven (locally) |
+| **Mint** | 🟡 Payload forgeable; `pow` token is server-issued, not minted |
+| **Verdict** | ⚪ Not tested — read-only pass, no live scoring acceptance measured |
+| **Proof model** | Client assembles fingerprint → sensor seals with static AES-256-CTR → server-issued PoW (`num=4096`) as a beacon-emission cost gate |
+| **Reviewed grade** | 7 |
+| **Scope** | wish.com (ContextLogic) deployment; no account data touched |
+| **Atlas** | [dfp-redteam-index](https://github.com/JWally/dfp-redteam-index) · [Ecommerce Fraud & Risk dossier](https://github.com/JWally/dfp-redteam-index/blob/main/dossiers/03-ecommerce-fraud-and-risk.md) · [Integration & API shapes](https://github.com/JWally/dfp-redteam-index/blob/main/guides/INTEGRATION_AND_API_SHAPES.md) · [Quirks & Novelties](https://github.com/JWally/dfp-redteam-index/blob/main/guides/QUIRKS_AND_NOVELTIES.md) · [Proof Models & Crypto](https://github.com/JWally/dfp-redteam-index/blob/main/guides/PROOF_MODELS_AND_CRYPTO.md) |
 
-- Wire envelope: a binary blob (the "`Be` magic" from the first pass was just
-  the first ciphertext bytes, not a header — out length == in length).
-- Decryption: `AES-256-CTR(key=7af086d4c2afa1bc7a8ecf87567600c8e80d0d1e9f3c2ff75c9c3d56c4f7a187,
-  counter=aa3ba71ff157dcb6ea1bfe788d1e700b)` → gzip → JSON.
-- Plaintext shape (19 signals per event):
+---
 
-```json
-{
-  "user": [ 19 action records: language, browser, plugins, load, cfp (canvas),
-            hdls, ipfi, mcon, opd, rndrtl, scr, wgp (webgl),
-            jsm, stm, webgl, wrtc, imm, pow ],
-  "bcn": "10913773-011f-43f0-b867-d1857d93e8ce",
-  "si": "9b7afadc4f9b",
-  "powt": "GEBme0ihiCI=-4096-v2",
-  "userId": "b1382e45317640ad8042a326de331dc3",
-  "userAgent": "Mozilla/5.0 ...",
-  "url": "https://www.wish.com/",
-  "refer": ""
-}
+## How It Works & Integrates
+
+The classic fraud-sensor shape, observed on Wish:
+
+```
+wish.com → <acct>.cdn4.forter.com/sn/<acct>/script.js     (sensor, 593 KB)
+        → cdn123.forter.com/?u=<site>&v=2                  (config probe)
+        → cdn0.forter.com/<acct>/<site>/prop.json          (config, encrypted c:)
+        → POST cdn3.forter.com/events                      (fingerprint — sendBeacon Blob)
+        → POST cdn0.forter.com/.../wpt.json                 (timing — plaintext JSON)
+        → sets forterToken cookie                           (site-scoped)
 ```
 
-The static key was confirmed at runtime by hooking `crypto.subtle.importKey`
-on the real sensor — matches the static init exactly. The `pow` field is a
-server-issued PoW cost gate (`num=4096`), not payload integrity.
+| Endpoint | Body | Readable? |
+|---|---|---|
+| `cdn3.forter.com/events` | Blob (sendBeacon) | **encrypted** (`Be` magic) |
+| `…/wpt.json` | `{"wpt":37.1,"sct":46.1,"dlt":11.5}` | ✅ plaintext |
+| `…/prop.json` | `{"c":"uw/4wdd6bG4=","d":3,"v":"2"}` | config (encrypted `c`) |
+| `cdn123.forter.com/?u=&v=2` | tiny | response |
 
-## The decrypt/tamper harness
+**The `forterToken` cookie** carries a `<site_id>_<ts>__<b64:16B>_-<chk>-v2` envelope — a 32-hex site id, unix ms, a high-entropy 16-byte base64 payload (a key/token), a checksum, `-v2`. The fingerprint does **not** ride in the cookie; it's the `/events` body.
 
-`scripts/ftr-decrypt.py` — decrypt a captured `/events` blob, dump the JSON,
-modify a signal, re-encrypt, and show the round-trip:
+**Server API shape.** On the merchant side, Forter is a synchronous decision call: `POST /v2/orders` returns `{status, transaction, action approve/decline/not reviewed, reasonCode, recommendations[], additionalTags}`. The client artifact (`forterToken`) is embedded inside the merchant's own request body, and the merchant backend makes the decision call at the moment of consequence (login, checkout, account-create). The vendor's guarantee is the point — it accepts full order context and backs the verdict financially. What the backend *withholds* from the client is the actual scoring: the client only ever sees the PoW challenge and the sealed envelope, never the verdict logic.
+
+---
+
+## How We Took It Apart
+
+**The chokepoint was the `sendBeacon` boundary** — the only place the body is visible before it leaves the page.
+
+- **First pass (2026-10-31):** captured the `/events` blob and read the `Be` prefix as an envelope header. Wrong — it's just the first ciphertext bytes (out length == in length).
+- **The decrypt (2026-11-01):** recovered the **static 32-byte AES-256 key from the sensor's static init** and confirmed it live by hooking `crypto.subtle.importKey`/`encrypt` on the real sensor — runtime key bytes match the static init exactly.
+
+The crypto, recovered from the sensor:
+
+- `n9M = new Uint32Array([-U_O,-k6b,-S$q,-i8j,F9G,-J27,H0g,-R1P])` — a static 32-byte AES-256 key, imported as `raw` via `crypto.subtle.importKey`.
+- Counter (16 bytes, also static): `aa 3b a7 1f f1 57 dc b6 ea 1b fe 78 8d 1e 70 0b`.
+- Flow: **telemetry JSON → gzip → AES-256-CTR → wire blob**. No per-request random IV, no asymmetric wrapping for the events channel.
+
+What stayed opaque: nothing material about the payload. The round-trip is proven locally; live scoring acceptance was not tested.
+
+---
+
+## Signals, Tells & Live Behavior
+
+19 action records per event, in this exact list ordering:
+
+```
+language, time, browser, plugins, load, cfp, hdls, ipfi, mcon, opd,
+rndrtl, scr, wgp, jsm, stm, webgl, wrtc, imm, pow
+```
+
+Envelope fields: `bcn` (beacon id), `si`, `powt`, `userId`, `userAgent`, `url`, `refer`.
+
+Signal surface per source: navigator (222), localStorage (44), userAgent (40), webgl (18 + `UNMASKED_*`), canvas/`toDataURL` (incl. font metrics), screen, `hardwareConcurrency`, `deviceMemory`, plugins, mouse/touch/keyboard, performance, `btoa`/`atob` + XOR (`encrypt:3`) — the classic device fingerprint, assembled client-side.
+
+The `pow` field is a server-issued PoW cost gate (`{"challenge":"GEBme0ihiCI=","num":4096,"v":"2"}`), not payload integrity.
+
+**Live matrix:** no live-tamper matrix was run (read-only pass). The Wish `/api/order` token test returned 403 for every `forterToken` variant (auth-gated), so no server-acceptance conclusion was drawn there.
+
+---
+
+## Quirks & Novelties
+
+- **The key that survived re-minification.** The same hardcoded AES-256 key persisted through a full re-minification from the Oct-31 to the Dec-03 build. Any build decrypts any blob. This is the negative lesson of the year: the wire wrapper buys nothing.
+- **Staged blobs leak plaintext before encryption.** The sensor creates a page-world `Blob(text/plain; charset=UTF-8)` containing the **plaintext** first, then `Blob(…charset=gzip)`, then encrypts. Hook `Blob` and you read the payload before the AES layer ever runs — a design accident (presumably for debug logging) that leaks to the page.
+- **`T1…T100` native-function integrity battery.** Forter runs an exhaustive integrity battery against native functions. `T10`/`T51` `Function#toString` is the cheapest native-integrity probe — when someone wraps a native (Puppeteer, Playwright, any hook), the string becomes the wrapper's source, compared against the expected `[native code]` signature. `T92` enumerates `Object.getOwnPropertyNames(window)` and catches Playwright's `__playwright__binding__` own-property.
+- **The `T99` trap — the standout.** It hooks `canPlayType` (easy to reach, rarely fingerprinted) and inverts the semantic: the trap fires when you *honour the callback*. Any hook that respects the callback hands Forter a clean "I'm hooked" signal without ever comparing strings → `isPS:true` (patched).
+- **PoW cost gate on beacon issuance.** A server-issued `pow`/`powt` challenge (`num=4096`) separates "can I send a beacon at all" from "does the server trust the beacon" — genuinely unusual in the fraud-sensor space.
+- **Control-flow flattening + string encoding** (`for(;i1r!==9;){switch(i1r){case 5:…}}`) — switch-flattened, **not** a VM. Cheap obfuscation, same class as SEON/Castle.
+- **Companion endpoints are plaintext** (`wpt.json`, `prop.json`), giving a clean format map even before key recovery.
+
+---
+
+## Strengths, Weaknesses & Builder Takeaway
+
+**Copy:**
+- A lightweight, server-issued PoW challenge as a beacon-emission throttle.
+- A native-source canary on a handful of accessors you actually rely on — pick ones the target automation *must* tamper with (`navigator.webdriver`, `navigator.userAgentData`, `screen.availWidth`, `hardwareConcurrency`) and log the *hint* of tampering (e.g., any `{` in a getter's source). Don't ship all of Forter's battery — it's readable and expensive.
+- The `T99` inversion trick: fire the trap when a hook *honours* the callback, catching careful hooks that never compare strings.
+
+**Avoid:**
+- Shipping a static AES key in the client with no MAC over the plaintext. One captured blob = full plaintext for every visitor to that build.
+- No per-request random IV, no asymmetric wrapping for the events channel.
+- No MAC or signature over the plaintext — the round-trip re-encrypts to a structurally identical envelope, so the server can't distinguish a forged beacon from a genuine one by format alone.
+- Treating `pow` as integrity — it's a cost gate, and nothing binds the sealed blob to the challenge.
+- If you need the client to seal, derive from a per-session ECDH handshake *and* MAC the plaintext with a server-visible commitment (see Keyring — noting even Keyring's version needs a server-side binding to be sound). Or just do `JSON → gzip → base64` and let the wire be readable; trust the server-issued token, not the wire wrapper. Forter's architecture would be no less secure and far simpler if the AES layer were deleted entirely.
+
+---
+
+## Demo, Artifacts & Files
+
+**Watch the capture** (terminal capture of `scripts/demo-forter.py` printing the complete decrypted `/events` payload — wire 5,808 B → AES-CTR → gzip → full JSON, 19 signals, no truncation):
+
+<img src="assets/videos/full-payload-demo.gif" width="720" alt="Forter full payload demo" />
+
+<video controls preload="metadata" width="720"><source src="assets/videos/full-payload-demo.mp4" type="video/mp4"></video>
+
+Reproduce it yourself:
+
+```bash
+python3 scripts/demo-forter.py artifacts/decrypted/events-full.json
+```
+
+The full plaintext JSON is also at [artifacts/decrypted/events-full.json](artifacts/decrypted/events-full.json) (24,556 B).
+[Download the mp4](https://raw.githubusercontent.com/JWally/dfp-redteam-forter/main/assets/videos/full-payload-demo.mp4)
+
+### The decrypt/tamper harness
+
+`scripts/ftr-decrypt.py` — decrypt a captured `/events` blob, dump the JSON, modify a signal, re-encrypt, and show the round-trip:
 
 ```bash
 python3 scripts/ftr-decrypt.py <captured-blob.bin>
@@ -62,42 +151,23 @@ round-trip:
   -> structurally identical envelope; server can't tell it from a genuine beacon by format.
 ```
 
-**Proof:** the captured wire blob decrypts to full readable JSON (canvas/webgl/
-UA/network signals), and a tampered copy re-encrypts to a structurally
-identical envelope — the transport provides zero integrity because **the key
-ships in the client**. Captured blobs + decrypted outputs in
-`artifacts/decrypted/`.
+**Proof:** the captured wire blob decrypts to full readable JSON (canvas/webgl/UA/network signals), and a tampered copy re-encrypts to a structurally identical envelope — the transport provides zero integrity because **the key ships in the client**. Captured blobs + decrypted outputs in `artifacts/decrypted/`.
 
-## Status
-
-- 🟢 Read payload: full 19-signal plaintext via recovered AES-CTR key
-- 🟢 Tamper with payload: decrypt → modify → re-encrypt round-trip proven
-- 🟡 Mint token: payload forgeable, but the `pow` token is server-issued (not minted)
-
-## Demo video — the full shipped payload
-
-**Watch the capture** (terminal capture of `scripts/demo-forter.py` printing
-the complete decrypted `/events` payload — wire 5,808 B → AES-CTR → gzip →
-full JSON, 19 signals, no truncation):
-
-<img src="assets/videos/full-payload-demo.gif" width="720" alt="Forter full payload demo" />
-
-<video controls preload="metadata" width="720"><source src="assets/videos/full-payload-demo.mp4" type="video/mp4"></video>
-
-Reproduce it yourself:
-
-```bash
-python3 scripts/demo-forter.py artifacts/decrypted/events-full.json
-```
-
-The full plaintext JSON is also at [artifacts/decrypted/events-full.json](artifacts/decrypted/events-full.json)
-(24,556 B).
-[Download the mp4](https://raw.githubusercontent.com/JWally/dfp-redteam-forter/main/assets/videos/full-payload-demo.mp4)
-
-## Files
+### Files
 
 - `scripts/ftr-decrypt.py` — decrypt + tamper harness
 - `scripts/ftr-raw2.mjs` — captures the wire blob as raw bytes (sendBeacon hook)
 - `scripts/ftr-subtle.mjs` — hooks `crypto.subtle` to confirm the static key
+- `scripts/ftr-*.mjs` — capture probes (flow, events, blob-hook)
 - `artifacts/decrypted/` — decrypted payloads (full, ice, tampered)
-- writeups: `FORTER_SENSOR_PASS_2026_10_31.md`, `FORTER_DECRYPT_2026_11_01.md`
+- `artifacts/forter-payload.json` — the encrypted `/events` Blob bodies
+- `artifacts/forter-token.json` — decoded `forterToken`
+- `artifacts/events-capture.json` — wpt/config POSTs
+- `artifacts/forter-sensor.js` — the 593 KB sensor (from cdn4)
+- writeups: `FORTER_SENSOR_PASS_2026_10_31.md` (first pass), `FORTER_DECRYPT_2026_11_01.md` (the decrypt)
+
+### Honest caveats
+
+- We did **not** ship the tampered blob to a live endpoint (read-only pass); the round-trip is proven locally. Whether the server *accepts* tampered signals for scoring is untested — but the transport layer provides zero protection: the key ships in the client.
+- The `pow`/`powt` token is a server-issued challenge (`num=4096` PoW); not minted. It's a cost gate on beacon issuance, not payload integrity.
+- Beacons were captured at the `sendBeacon` boundary (the only place the body is visible). No account data touched.
