@@ -1,6 +1,6 @@
 # Forter — Sensor Teardown (Wish.com deployment)
 
-Forter's fraud sensor seals its `/events` telemetry with **AES-256-CTR using a key hardcoded in the client bundle** — recover it once and every visitor's fingerprint decrypts to plaintext JSON. The kicker: that same key survived a full re-minification from the Oct-31 to the Dec-03 build, so any build decrypts any blob. The transport provides *zero* integrity because the key ships to every visitor.
+Forter's fraud sensor seals its `/events` telemetry with **AES-256-CTR using a key hardcoded in the client bundle** — recover it once and every visitor's fingerprint decrypts to plaintext JSON. The kicker: that same key survived a full re-minification from the Oct-31 to the Dec-03 build, so any build decrypts any blob. The transport provides *zero* integrity because the key ships to every visitor. And underneath the crypto wrapper sits a genuinely wide sensor: a named **AI-agent-browser detector**, a cross-realm `Worker`/`srcdoc` sandbox, an active anti-debug layer, and a `T1…T100` battery that censuses WebGPU, DRM/EME, SpeechSynthesis, MIDI, Gamepad, USB, and XR.
 
 ---
 
@@ -39,7 +39,7 @@ wish.com → <acct>.cdn4.forter.com/sn/<acct>/script.js     (sensor, 593 KB)
 | `…/prop.json` | `{"c":"uw/4wdd6bG4=","d":3,"v":"2"}` | config (encrypted `c`) |
 | `cdn123.forter.com/?u=&v=2` | tiny | response |
 
-**The `forterToken` cookie** carries a `<site_id>_<ts>__<b64:16B>_-<chk>-v2` envelope — a 32-hex site id, unix ms, a high-entropy 16-byte base64 payload (a key/token), a checksum, `-v2`. The fingerprint does **not** ride in the cookie; it's the `/events` body.
+**The `forterToken` cookie** carries a `<site_id>_<ts>__<b64:16B>_-<chk>-v2` envelope — a 32-hex site id, unix ms, a high-entropy 16-byte base64 payload (a key/token), a checksum, `-v2`. The fingerprint does **not** ride in the cookie; it's the `/events` body. The sensor also caches config under the localStorage key `ftr__config`.
 
 **Server API shape.** On the merchant side, Forter is a synchronous decision call: `POST /v2/orders` returns `{status, transaction, action approve/decline/not reviewed, reasonCode, recommendations[], additionalTags}`. The client artifact (`forterToken`) is embedded inside the merchant's own request body, and the merchant backend makes the decision call at the moment of consequence (login, checkout, account-create). The vendor's guarantee is the point — it accepts full order context and backs the verdict financially. What the backend *withholds* from the client is the actual scoring: the client only ever sees the PoW challenge and the sealed envelope, never the verdict logic.
 
@@ -51,6 +51,7 @@ wish.com → <acct>.cdn4.forter.com/sn/<acct>/script.js     (sensor, 593 KB)
 
 - **First pass (2026-10-31):** captured the `/events` blob and read the `Be` prefix as an envelope header. Wrong — it's just the first ciphertext bytes (out length == in length).
 - **The decrypt (2026-11-01):** recovered the **static 32-byte AES-256 key from the sensor's static init** and confirmed it live by hooking `crypto.subtle.importKey`/`encrypt` on the real sensor — runtime key bytes match the static init exactly.
+- **The deep static pass (second audit):** walked the whole 593 KB bundle. The crypto wrapper is the least interesting part — the sensor is a cross-realm execution harness (blob `Worker` + `srcdoc` iframe running `createObjectURL('application/javascript')` that defines `self.md5`), an active anti-debug layer (`debugger;` canary + `Error.prepareStackTrace` hook), and a named AI-agent-browser detector.
 
 The crypto, recovered from the sensor:
 
@@ -64,18 +65,27 @@ What stayed opaque: nothing material about the payload. The round-trip is proven
 
 ## Signals, Tells & Live Behavior
 
-19 action records per event, in this exact list ordering:
+19 top-level action records per event, in this exact list ordering:
 
 ```
 language, time, browser, plugins, load, cfp, hdls, ipfi, mcon, opd,
 rndrtl, scr, wgp, jsm, stm, webgl, wrtc, imm, pow
 ```
 
-Envelope fields: `bcn` (beacon id), `si`, `powt`, `userId`, `userAgent`, `url`, `refer`.
+Envelope fields: `bcn` (beacon id), `si`, `powt`, `userId`, `userAgent`, `url`, `refer`. Internal action tags beyond the public 19 (`nopx`, `fpi`, `insertPC`) also appear in the bundle.
 
-Signal surface per source: navigator (222), localStorage (44), userAgent (40), webgl (18 + `UNMASKED_*`), canvas/`toDataURL` (incl. font metrics), screen, `hardwareConcurrency`, `deviceMemory`, plugins, mouse/touch/keyboard, performance, `btoa`/`atob` + XOR (`encrypt:3`) — the classic device fingerprint, assembled client-side.
+**The 19-record list is the shallow view.** Each record fans out into a much wider probe surface:
 
-The `pow` field is a server-issued PoW cost gate (`{"challenge":"GEBme0ihiCI=","num":4096,"v":"2"}`), not payload integrity.
+- **`opd` is the AI-agent detector.** It emits `{isAiAgent, isAiBrowser, aiAgentBrand}` and ships a hardcoded brand table: `grokbot`, `perplexity`, `perplexity_comet`, `magnitude`, `skyvern`, `browserUse`, `browserbase`, `director`, `stagehand`. It also greps for `__stagehandInjected` and Perplexity Comet's `[id^="pplx-agent-"]` / `#pplx-agent-0_0-overlay-stop-button` overlay DOM. This is explicit LLM-agent-browser fingerprinting, not generic bot heuristics.
+- **`webgl`** (18 + `UNMASKED_*`), canvas/`toDataURL` (incl. font metrics), screen, `hardwareConcurrency`, `deviceMemory`, plugins, mouse/touch/keyboard, performance, `btoa`/`atob` + XOR (`encrypt:3`).
+- **`wgp`** — `navigator.gpu.requestAdapter()` with `limits`/`info` reads.
+- **`jsm`** — `getHighEntropyValues` / `userAgentData` UA-CH pull, plus `navigator.storage.estimate()`.
+- **`stm`** — `speechSynthesis.getVoices()` on `voiceschanged`, `mediaDevices.enumerateDevices()` + legacy `getSources`.
+- **`wrtc`** — full ICE candidate/SDP exfiltrated (`"SDP":"v=0\r\no=- 8313019651235190690 2 IN IP4 127.0.0.1\r\n…"` in `events-ice.json`).
+- **`imm`** — behavioral events validated for `isTrusted`.
+- **`pow`** — server-issued PoW cost gate (`{"challenge":"GEBme0ihiCI=","num":4096,"v":"2"}`, wire form `"powt":"GEBme0ihiCI=-4096-v2"`), not payload integrity.
+
+**The `T1…T100` battery is an exotic-API census, not just a `Function#toString` check.** `T10` returns `{cdc_override_array, webdriver, e, i, ii}` — a combined ChromeDriver (`cdc_` array) + native-source probe. `T50` adds a `contentWindow` getter native-source check. `T51` is a broad `protos` map covering `sendBeacon`, `vendorSub`, `contentWindow`, `getGamepads`, `getBattery`, `requestMIDIAccess`, `usb`, `xr`, `storageBuckets`, `adAuctionComponents`, `requestMediaKeySystemAccess`/`createSession` (EME/DRM), `decodingInfo` (MediaCapabilities), and more.
 
 **Live matrix:** no live-tamper matrix was run (read-only pass). The Wish `/api/order` token test returned 403 for every `forterToken` variant (auth-gated), so no server-acceptance conclusion was drawn there.
 
@@ -85,8 +95,11 @@ The `pow` field is a server-issued PoW cost gate (`{"challenge":"GEBme0ihiCI=","
 
 - **The key that survived re-minification.** The same hardcoded AES-256 key persisted through a full re-minification from the Oct-31 to the Dec-03 build. Any build decrypts any blob. This is the negative lesson of the year: the wire wrapper buys nothing.
 - **Staged blobs leak plaintext before encryption.** The sensor creates a page-world `Blob(text/plain; charset=UTF-8)` containing the **plaintext** first, then `Blob(…charset=gzip)`, then encrypts. Hook `Blob` and you read the payload before the AES layer ever runs — a design accident (presumably for debug logging) that leaks to the page.
-- **`T1…T100` native-function integrity battery.** Forter runs an exhaustive integrity battery against native functions. `T10`/`T51` `Function#toString` is the cheapest native-integrity probe — when someone wraps a native (Puppeteer, Playwright, any hook), the string becomes the wrapper's source, compared against the expected `[native code]` signature. `T92` enumerates `Object.getOwnPropertyNames(window)` and catches Playwright's `__playwright__binding__` own-property.
-- **The `T99` trap — the standout.** It hooks `canPlayType` (easy to reach, rarely fingerprinted) and inverts the semantic: the trap fires when you *honour the callback*. Any hook that respects the callback hands Forter a clean "I'm hooked" signal without ever comparing strings → `isPS:true` (patched).
+- **Named AI-agent-browser fingerprinting.** The `opd` action carries a hardcoded brand table (`grokbot`, `perplexity`, `perplexity_comet`, `magnitude`, `skyvern`, `browserUse`, `browserbase`, `director`, `stagehand`) plus `__stagehandInjected` and `[id^="pplx-agent-"]` DOM probes. Forter is one of the few sensors that fingerprints LLM-agent browsers *by name*.
+- **Cross-realm execution harness.** A blob `Worker` (execution timing, terminated after) plus a `srcdoc` iframe running `createObjectURL('application/javascript')` that defines `self.md5` — a sandboxed MD5/worker timing rig, not just a `workerExecTime` number.
+- **Active anti-debug layer.** A `debugger;` canary tested via regex-escaped `Function#toString`, plus an `Error.prepareStackTrace` hook to detect stack-trace tampering. The "cheap obfuscation, not a VM" verdict holds — but there's a real anti-debug layer underneath.
+- **`T99` — the standout trap.** It hooks `media.canPlayType` inside a MediaCapabilities/EME cluster (`mediaCapabilities`, `decodingInfo`, `requestMediaKeySystemAccess`, `createSession`) and inverts the semantic: the trap fires when you *honour the callback*. Any hook that respects the callback hands Forter a clean "I'm hooked" signal without ever comparing strings → `isPS:true` (patched).
+- **`MutationObserver` trap.** Detects a missing/patched `MutationObserver` and reports `"observer is not available"` with a stack.
 - **PoW cost gate on beacon issuance.** A server-issued `pow`/`powt` challenge (`num=4096`) separates "can I send a beacon at all" from "does the server trust the beacon" — genuinely unusual in the fraud-sensor space.
 - **Control-flow flattening + string encoding** (`for(;i1r!==9;){switch(i1r){case 5:…}}`) — switch-flattened, **not** a VM. Cheap obfuscation, same class as SEON/Castle.
 - **Companion endpoints are plaintext** (`wpt.json`, `prop.json`), giving a clean format map even before key recovery.
@@ -99,6 +112,7 @@ The `pow` field is a server-issued PoW cost gate (`{"challenge":"GEBme0ihiCI=","
 - A lightweight, server-issued PoW challenge as a beacon-emission throttle.
 - A native-source canary on a handful of accessors you actually rely on — pick ones the target automation *must* tamper with (`navigator.webdriver`, `navigator.userAgentData`, `screen.availWidth`, `hardwareConcurrency`) and log the *hint* of tampering (e.g., any `{` in a getter's source). Don't ship all of Forter's battery — it's readable and expensive.
 - The `T99` inversion trick: fire the trap when a hook *honours* the callback, catching careful hooks that never compare strings.
+- Named AI-agent-browser detection: a small brand table + a couple of DOM markers (`__stagehandInjected`, agent-overlay selectors) is cheap and catches a class of traffic generic bot heuristics miss.
 
 **Avoid:**
 - Shipping a static AES key in the client with no MAC over the plaintext. One captured blob = full plaintext for every visitor to that build.
